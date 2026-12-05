@@ -256,7 +256,9 @@ var TICK_MS = 100;
 var START_DELAY = 0.12;
 var LATE_GRACE = 0.04;   // これ以上遅れた打音は捨てる（まとめ鳴り防止）
 var END_TAIL = 1.6;      // 終了ベルの余韻
-var OUTPUT = 1.4;          // 全音量最大・全音重なりの実測ピークが0.9未満になる上限
+var OUTPUT = 2.8;          // 2026-12 増量（スマホで小さいとの声）。上限超えは下の安全回路で丸める
+var SAFE_KNEE = 0.8;       // ここまでは素通し。超えた分だけ0.98に向けてなめらかに丸める
+var TOP_HZ = 4000;         // ガイド音の倍音はここまで（高すぎる倍音は耳に刺さる）
 var STALL_MS = 1200;
 var RESUME_TIMEOUT_MS = 2500;
 
@@ -383,11 +385,23 @@ function wood(ctx, hz){
     return atk * (body + knock) * 0.8;
   });
 }
+/* 持続音の波形。スマホのスピーカーは低音（基音）がほぼ鳴らないため、2〜4倍音を厚くして
+   同じ音程のまま聞こえやすくする。音の最高点で TOP_HZ を超える倍音は入れない */
+var SUSTAIN_H = [0.75, 0.7, 0.45, 0.28, 0.17, 0.1, 0.06, 0.035];
 function createKit(ctx){
-  var h = [0, 1, 0.5, 0.26, 0.12, 0.06, 0.025];
+  var waves = {};
   return {
     click: wood(ctx, 900), accent: wood(ctx, 1200),
-    wave: ctx.createPeriodicWave(new Float32Array(h.length), new Float32Array(h))
+    wave: function(topMidi){
+      var top = midiToHz(topMidi), n = 0;
+      while(n < SUSTAIN_H.length && top * (n + 1) <= TOP_HZ) n++;
+      n = Math.max(1, n);
+      if(!waves[n]){
+        var h = [0].concat(SUSTAIN_H.slice(0, n));
+        waves[n] = ctx.createPeriodicWave(new Float32Array(h.length), new Float32Array(h));
+      }
+      return waves[n];
+    }
   };
 }
 
@@ -401,11 +415,13 @@ function oscillator(ctx, hz, at, until, gain, type){
   return o;
 }
 
-/* ピアノ系の打音：倍音ほど小さく、速く消える。音程がぶれないよう倍音は整数比 */
-var PIANO = [[1,0.62,1],[2,0.30,0.7],[3,0.13,0.5],[4,0.07,0.35],[5,0.03,0.25]];
+/* ピアノ系の打音：倍音ほど小さく、速く消える。音程がぶれないよう倍音は整数比。
+   [倍音, 大きさ, 減衰の速さ]。スマホで聞こえるよう2〜3倍音を厚めに */
+var PIANO = [[1,0.42,1],[2,0.36,0.75],[3,0.22,0.55],[4,0.13,0.42],[5,0.08,0.32],[6,0.045,0.25]];
 function playNote(ctx, out, e, at){
   var hz = midiToHz(e.midi), dur = Math.max(0.15, e.dur);
   PIANO.forEach(function(p){
+    if(p[0] > 1 && hz * p[0] > TOP_HZ) return;
     var g = ctx.createGain(), end = at + dur, tau = Math.min(0.75, dur * 0.4) * p[2];
     var peak = 0.34 * e.level * p[1];
     g.gain.setValueAtTime(0, at);
@@ -437,7 +453,7 @@ function playSustain(ctx, kit, out, e, at, until, offset){
   g.connect(out);
 
   var o = ctx.createOscillator(), origin = at - offset;
-  o.setPeriodicWave(kit.wave);
+  o.setPeriodicWave(kit.wave(Math.max.apply(null, c.points.map(function(p){ return p[1]; }))));
   o.frequency.setValueAtTime(midiToHz(midiAt(c, offset)), at);
   c.points.forEach(function(p){
     var t = origin + p[0];
@@ -489,9 +505,28 @@ function scheduleEvent(ctx, kit, buses, e, origin){
 }
 
 function curve(v){ return Math.pow(v / 100, 1.5); }
-function createMixer(ctx, vol){
+function safeCurve(){
+  var n = 4097, c = new Float32Array(n), room = 0.98 - SAFE_KNEE;
+  for(var i = 0; i < n; i++){
+    var x = (i / (n - 1) * 2 - 1) * 2, a = Math.abs(x); // 実際の振幅（±2）
+    var y = a <= SAFE_KNEE ? a : SAFE_KNEE + room * Math.tanh((a - SAFE_KNEE) / room);
+    c[i] = (x < 0 ? -y : y) / 2;
+  }
+  return c;
+}
+/* opts.limiter=false は計測用（リミッターに入る前の大きさを測る） */
+function createMixer(ctx, vol, opts){
   var master = ctx.createGain(), click = ctx.createGain(), guide = ctx.createGain(), bell = ctx.createGain();
-  click.connect(master); guide.connect(master); bell.connect(master); master.connect(ctx.destination);
+  click.connect(master); guide.connect(master); bell.connect(master);
+  if(opts && opts.limiter === false) master.connect(ctx.destination);
+  else {
+    // 音割れ防止。DynamicsCompressor は鳴り始めの約50msを最大13dB絞る（実測）ため使わない。
+    // 波形の大きさだけで決まる曲線なので、遅延も音量の揺れもなく、SAFE_KNEE未満の音は一切変えない
+    var pre = ctx.createGain(), shaper = ctx.createWaveShaper(), post = ctx.createGain();
+    pre.gain.value = 0.5; post.gain.value = 2; // 曲線の入力は±1までなので、±2までを扱えるよう半分にして戻す
+    shaper.curve = safeCurve();
+    master.connect(pre); pre.connect(shaper); shaper.connect(post); post.connect(ctx.destination);
+  }
   master.gain.value = OUTPUT * curve(vol.master); click.gain.value = curve(vol.click); guide.gain.value = curve(vol.guide);
   return {click: click, guide: guide, bell: bell, set: function(v){
     var t = ctx.currentTime;
