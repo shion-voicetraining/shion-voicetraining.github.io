@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish a confirmed SHION Street Academy draft. Requires Python 3.9+, git and Claude Code."""
+"""Publish a confirmed SHION Street Academy draft using Python 3.9+, git, gh and Claude Code."""
 import argparse
 from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
@@ -85,6 +85,32 @@ def put(path, data):
     with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as f:
         f.write(data)
     Path(f.name).replace(path)
+
+def save_announcement(out, draft_copy, url):
+    """Keep the user's wording when the booking link becomes available."""
+    dest, template = out / "媒体別告知文.md", out / ".announcement-template.md"
+    token = "〈自己集客URL〉"
+    previous_link = out / ".registration-url"
+    previous_url = previous_link.read_text() if previous_link.exists() else ""
+    if dest.exists():
+        previous = dest.read_text()
+        if previous_url:
+            previous = previous.replace(previous_url, token).replace("\n配信用原稿\n", "\n受付開始後の配信用下書き\n", 1)
+        if not template.exists() or previous != template.read_text():
+            if template.exists() and draft_copy != template.read_text():
+                raise ValueError("確定稿と手直しした告知文の両方に変更があります。媒体別告知文.mdを照合してください。")
+            draft_copy_to_send = previous
+        else:
+            draft_copy_to_send = draft_copy
+    else:
+        draft_copy_to_send = draft_copy
+    if url:
+        if draft_copy_to_send.count(token) != len(CHANNELS):
+            raise ValueError("編集済み告知文の各媒体の自己集客URL欄を確認してください。")
+        draft_copy_to_send = draft_copy_to_send.replace(token, url).replace("\n受付開始後の配信用下書き\n", "\n配信用原稿\n", 1)
+    put(dest, draft_copy_to_send)
+    put(template, draft_copy)
+    put(previous_link, url)
 
 def editorial(draft, output):
     payload = json.dumps(draft, ensure_ascii=False, sort_keys=True)
@@ -214,8 +240,7 @@ def execute(args):
         timing = render(repo, d, day, copy, url, today, filename if picture.exists() else None)
         for filename in ("index.html", "course/index.html"):
             shutil.copyfile(repo / filename, out / filename.replace("/", "-"))
-        note = "受付開始後の配信用下書き" if not url else "配信用原稿"
-        chunks = [d["title"], note]
+        chunks = [d["title"], "受付開始後の配信用下書き"]
         if picture.exists():
             shutil.copyfile(picture, out / filename)
             chunks.append(f"[SNS画像（1200×630）]({filename})")
@@ -223,8 +248,8 @@ def execute(args):
             date_label = (f"{day.month}/{day.day}（{'月火水木金土日'[day.weekday()]}）{d['start']}〜"
                           if channel == "X" else timing)
             chunks.extend(["## " + channel, copy[channel] + "\n" + date_label + "　" + d["format"]
-                           + "\n" + (url or "〈自己集客URL〉")])
-        put(out / "媒体別告知文.md", "\n\n".join(chunks) + "\n")
+                           + "\n〈自己集客URL〉"])
+        save_announcement(out, "\n\n".join(chunks) + "\n", url)
         run(["git", "diff", "--check"], cwd=repo)
         paths = ["index.html", "course/index.html"]
         if picture.exists():
