@@ -112,10 +112,14 @@ def save_announcement(out, draft_copy, url):
     put(template, draft_copy)
     put(previous_link, url)
 
-def editorial(draft, output):
+def editorial(draft, output, copy_file=None):
     payload = json.dumps(draft, ensure_ascii=False, sort_keys=True)
     cache = output / (".claude-" + sha256((PROMPT + payload).encode()).hexdigest()[:20] + ".json")
-    if cache.exists():
+    if copy_file:
+        result = json.loads(Path(copy_file).read_text())
+        if any(result.get(k) != draft[k] for k in ("course_id", "date", "title")):
+            raise ValueError("デスクトップ版の原稿と確定稿の講座・開催日が一致しません。")
+    elif cache.exists():
         result = json.loads(cache.read_text())
     else:
         with tempfile.TemporaryDirectory() as sandbox:
@@ -229,7 +233,7 @@ def execute(args):
                 header[12:24] != b"IHDR" + (1200).to_bytes(4, "big") + (630).to_bytes(4, "big")):
             raise ValueError("確定済みの1200×630pxのPNG画像を確認してください。")
     out.mkdir(mode=0o700, exist_ok=True)
-    copy = editorial(d, out)
+    copy = editorial(d, out, getattr(args, "copy_json", None))
     with tempfile.TemporaryDirectory() as directory:
         repo = Path(directory) / "site"
         run(["git", "clone", "--quiet", "--depth=1", "--branch", "main", REMOTE, str(repo)])
@@ -269,6 +273,7 @@ def execute(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("draft", help="確定済み講座のJSON（公開情報のみ）")
+    parser.add_argument("--copy-json", help="Claude Codeデスクトップ版の原稿（course_id, date, title, intro, X, 公式LINE, Discord）")
     parser.add_argument("--publish", action="store_true", help="教室サイトのmainへ反映")
     parser.add_argument("--registration-url", help="日程受付を確認した回の自己集客URL")
     try:
