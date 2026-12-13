@@ -238,8 +238,8 @@ def execute(args):
         if asset:
             shutil.copyfile(asset, picture)
         timing = render(repo, d, day, copy, url, today, filename if picture.exists() else None)
-        for filename in ("index.html", "course/index.html"):
-            shutil.copyfile(repo / filename, out / filename.replace("/", "-"))
+        for page_path in ("index.html", "course/index.html"):
+            shutil.copyfile(repo / page_path, out / page_path.replace("/", "-"))
         chunks = [d["title"], "受付開始後の配信用下書き"]
         if picture.exists():
             shutil.copyfile(picture, out / filename)
